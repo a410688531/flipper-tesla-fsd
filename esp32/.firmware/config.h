@@ -193,11 +193,31 @@
 #define BUTTON_DEBOUNCE_MS        50u
 #define LONG_PRESS_MS           3000u   // Long press → toggle NAG killer
 #define DOUBLE_CLICK_MS          400u   // Max gap between two clicks for double-click
+#define TRIPLE_CLICK_MS          700u   // Max gap between clicks 2 and 3 for triple-click
+                                        // (deliberately wider than DOUBLE_CLICK_MS: if the
+                                        // window closed early, a third click would fire the
+                                        // double-click action and then a separate single
+                                        // click — two unintended actions from one gesture)
 #define FACTORY_RESET_HOLD_MS   5000u   // Hold duration to arm factory reset
 #define FACTORY_RESET_WINDOW_MS 20000u  // Clean-boot window during which reset is possible
 #define STATUS_PRINT_MS       5000u   // Periodic status line when Active
 #define WIFI_STA_CONNECT_TIMEOUT_MS 10000u  // Try saved infrastructure WiFi before AP fallback
 #define WIFI_HOSTNAME_DEFAULT "tesla-fsd"  // Station hostname until the user sets one
+
+// ── On-demand hotspot (power saving) ─────────────────────────────────────────
+// The radio stays off at boot: an AP beacons forever and costs ~100 mA above
+// the CAN-only draw, for a dashboard nobody is reading while the car drives.
+// A triple click brings it up; it then stays up for as long as at least one
+// client is associated, and shuts itself down after this long with none.
+#define HOTSPOT_IDLE_OFF_MS  120000u  // Idle time with 0 clients before the AP goes off
+#define HOTSPOT_POLL_MS         500u  // How often the client count is sampled
+
+// Acknowledgement flash: three quick off/on flickers of the current status
+// colour, so a press that only lands in the serial log still gets a visible
+// confirmation. Deliberately not white — full-brightness white ×3 means
+// "factory reset armed", and a dim white would look too much like it.
+#define LED_FLASH_PULSES          3u
+#define LED_FLASH_STEP_MS       100u
 #ifndef GEAR_LEVER_CACHED_COUNTER_MAX_AGE_MS
 #define GEAR_LEVER_CACHED_COUNTER_MAX_AGE_MS 500u  // Immediate 0x229 TX only if latest live counter is fresh
 #endif

@@ -502,8 +502,11 @@ bool http_can_stream_reserve() {
 }
 
 void http_can_stream_init() {
-    if (g_started) return;
     http_can_stream_reserve();
+    // Called again on every hotspot start: the :82 listener did not survive
+    // WiFi.mode(WIFI_OFF), so release whatever is left and bind afresh. stop()
+    // on a listener that is already down is a no-op.
+    if (g_started) g_server.stop();
     g_server.begin();
     g_server.setNoDelay(true);
     g_started = true;

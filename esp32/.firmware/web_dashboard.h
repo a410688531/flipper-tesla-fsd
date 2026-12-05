@@ -13,7 +13,9 @@
  * WebSocket port 81 : pushes JSON state every 1 s;
  *                     receives control commands from the browser
  *
- * Call web_dashboard_init() once after wifi_ap_init() succeeds.
+ * Call web_dashboard_init() once after wifi_ap_init() succeeds, and again each
+ * time the hotspot is brought back up (the listening sockets do not survive
+ * WiFi.mode(WIFI_OFF) — routes are registered only on the first call).
  * Call web_dashboard_update() every loop iteration (after CAN processing).
  * If init was never called, update() is a safe no-op.
  */
@@ -33,6 +35,14 @@ void web_dashboard_init(FSDState *state,
 
 /** Service HTTP requests and WebSocket messages; broadcast state at 1 Hz. */
 void web_dashboard_update();
+
+/**
+ * Release the HTTP (80) and WebSocket (81) listening sockets and drop every
+ * client, so the next web_dashboard_init() can bind them again.  The route
+ * table is kept: the dashboard is ready the moment the hotspot comes back.
+ * Safe to call when the servers are already down.
+ */
+void web_dashboard_stop();
 
 /** Serial `debug`: log the size of each state push. Off at boot. */
 void web_dashboard_set_debug(bool on);

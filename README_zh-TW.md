@@ -1,7 +1,7 @@
-[English](README.md) | [繁體中文](README_zh-TW.md) | [简体中文](README_zh-CN.md)
+[简体中文](README.md) | [English](README_en.md) | [繁體中文](README_zh-TW.md)
 
 > [!WARNING]
-> **本翻譯可能落後於英文版。** 功能描述、CAN ID 表、硬體接線指南等以 [英文 README](README.md) 為準。如果你發現翻譯與英文版不一致，歡迎提交 PR 修正。
+> **本翻譯可能落後於英文版。** 功能描述、CAN ID 表、硬體接線指南等以 [英文 README](README_en.md) 為準。如果你發現翻譯與英文版不一致，歡迎提交 PR 修正。
 
 # Tesla Mod for Flipper Zero
 
@@ -239,7 +239,7 @@ ESP32 韌體會依偵測到的硬體版本對應 AP/DAS 狀態來源：
 **ESP32** — 直接從瀏覽器燒錄，什麼都不用裝：
 1. 取得燒錄器：打開線上的 **[Web Flasher](https://hypery11.github.io/flipper-tesla-fsd/install/)**，或從最新[版本](https://github.com/hypery11/flipper-tesla-fsd/releases)下載 `tesla-flasher.html` 打開 — 兩者都能在桌面版的 **Chrome、Edge 或 Opera** 上運作。
 2. 用 USB 接上板子，在你的板子旁按 **Install**，選擇序列埠。
-3. 完成後，連上板子的 Wi-Fi 網路並打開 `http://192.168.4.1` 來控制它。
+3. 完成後，**連按三下**板子上的按鈕開啟 Wi-Fi 熱點（預設關閉以省電，最後一個客戶端斷線 2 分鐘後會自動關閉），再連上板子的 Wi-Fi 網路並打開 `http://192.168.4.1` 來控制它。
 
 板子開機時處於 **Listen-Only 模式**（無法傳送），直到你在儀表板啟用 Active。接到車上的接線依你的 Tesla 車型／年份而定 — 見 [HARDWARE.md](HARDWARE.md) 或開 issue 詢問。
 

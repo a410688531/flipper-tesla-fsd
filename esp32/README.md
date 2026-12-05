@@ -46,7 +46,7 @@ Most CAN protocol handling from hypery11's Flipper Zero implementation (`fsd_han
 
 **WiFi Access Point + Web Dashboard** — inspired by [wjsall's ESP32 WiFi Web version](https://github.com/wjsall/tesla-fsd-controller) and [tuncasoftbildik's Tesla-style UI](https://github.com/tuncasoftbildik/tesla-can-mod):
 
-- **WiFi AP mode** — connects without internet, SSID: `Tesla-FSD`, password: `12345678`
+- **WiFi AP mode** — connects without internet, SSID: `Tesla-FSD`, password: `12345678`. Starts **on demand** (triple click or serial `ap`) and shuts itself down 2 minutes after the last client leaves, so the radio is not beaconing in the car
 - **Tesla dark theme UI** — mobile-first responsive design (optimized for phone in portrait)
   - Dark background (#0a0a1a) with accent gradients, inspired by Tesla's in-car UI
   - All HTML/CSS/JS embedded in firmware (no external CDN dependencies)
@@ -358,10 +358,9 @@ pio device monitor -b 115200
 [BTN] Single click : toggle Listen-Only / Active
 [BTN] Long press 3s: toggle NAG Killer
 [BTN] Double click : toggle BMS serial output
+[BTN] Triple click : toggle WiFi hotspot (auto-off after 2 min idle)
 [LED] Blue=Listen  Green=Active  Yellow=OTA  Red=Error
-[WiFi] AP: "Tesla-FSD"  IP: 192.168.4.1
-[WiFi] Dashboard: http://192.168.4.1
-[Web] HTTP :80  WS :81 — ready
+[WiFi] Hotspot off at boot — triple click, or 'ap' here, to start it
 ```
 
 ### Serial Commands
@@ -371,6 +370,7 @@ Type these into the serial monitor:
 | Command | Prints |
 |---|---|
 | `ip` | WiFi status and dashboard URLs |
+| `ap` | Start or stop the WiFi hotspot (same as a triple click) |
 | `canstat` | One line per CAN bus: RX/TX counts, rejected frames, hardware filter, then the controller's own state. TWAI: mode, controller state, TEC/REC, `rx_missed` (driver queue full), `rx_overrun` (controller FIFO full), `bus_err`, `tx_fail`, frames still waiting to be sent. MCP2515: mode, the EFLG error flags, TEC/REC and failed sends; the chip keeps no count of lost frames, so an overflow only shows as a flag. MCP2518FD (T-2CAN FD): mode, TEC/REC, bus-off / error-passive, RX FIFO overflow events, bus errors, failed sends and the measured crystal |
 
 ---
@@ -392,6 +392,7 @@ Type these into the serial monitor:
 | Single click | Toggle Listen-Only ↔ Active mode |
 | Long press (3s) | Toggle NAG Killer on/off |
 | Double click | Toggle BMS serial output |
+| Triple click | Toggle the WiFi hotspot on/off (see below) |
 | Hold 5 s within 20 s of a cold boot | Factory reset (clears NVS; LED turns white when armed, release to confirm) |
 
 ### LED Status
@@ -407,12 +408,25 @@ Type these into the serial monitor:
 
 ### WiFi Dashboard
 
-1. Connect phone to WiFi: **Tesla-FSD** (password: **12345678**)
-2. Open browser: **http://192.168.4.1**
-3. Monitor and control everything from the web UI
-4. Tap **STREAM LOG AND SAVE** to collect a CAN log on the phone; tap **STOP COLLECTING**, then **SAVE LOG FILE** to save it as a candump `.dump` file
-5. REST API available at `http://192.168.4.1/api/status`
-6. Raw CAN stream endpoint: `http://192.168.4.1:82/stream`. Address it by the device's IP or hostname; in a browser, only the dashboard's own page can read it
+The radio is **off by default** — the AP beacons constantly and costs roughly
+100 mA more than a CAN-only device, which matters when the module lives in the
+car. It is started on demand and shuts itself down again:
+
+1. **Triple click** the button (LED flashes white) — **or** send `ap` in the
+   serial monitor — to bring the hotspot up. The AP stays up for as long as at
+   least one client is associated, and goes off `120 s` after the last one
+   disconnects. Triple click again, or send `ap`, to shut it down early.
+2. Connect phone to WiFi: **Tesla-FSD** (password: **12345678**)
+3. Open browser: **http://192.168.4.1**
+4. Monitor and control everything from the web UI
+5. Tap **STREAM LOG AND SAVE** to collect a CAN log on the phone; tap **STOP COLLECTING**, then **SAVE LOG FILE** to save it as a candump `.dump` file
+6. REST API available at `http://192.168.4.1/api/status`
+7. Raw CAN stream endpoint: `http://192.168.4.1:82/stream`. Address it by the device's IP or hostname; in a browser, only the dashboard's own page can read it
+
+The idle timer counts *associated stations*, not traffic: a phone with the
+screen off stays connected, so the hotspot is not pulled out from under it. A
+station-connect (infrastructure) setup saved in the dashboard is unaffected —
+it is ignored while the radio is off, and the `ap` command starts the SoftAP.
 
 ### Why did the board restart? (reset reason)
 

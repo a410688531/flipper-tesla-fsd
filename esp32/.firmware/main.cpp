@@ -9,6 +9,8 @@
  *   Single click  → toggle Listen-Only / Active
  *   Long press 3s → toggle NAG Killer on/off
  *   Double click  → toggle BMS serial output
+ *   Triple click  → toggle the WiFi hotspot (off at boot; shuts itself down
+ *                   HOTSPOT_IDLE_OFF_MS after the last client leaves)
  *
  * Serial 115200 baud.  Status prints every 5 s when Active.
  * BMS output (when enabled): voltage, current, power, SoC, temp every 1 s.
@@ -172,6 +174,16 @@ static void print_can_stats() {
                   loop_stage_name(r.max_stage), (unsigned long)r.slow);
 }
 
+// ── On-demand hotspot ────────────────────────────────────────────────────────
+// Defined next to the button state machine below. web_service_once() and the
+// serial command come first in this file, so what they touch is declared here.
+// The flag is raised by the button, the "ap" command and the idle timer, and
+// serviced by whichever context owns the web servers — see hotspot_stop().
+static volatile bool g_hotspot_stop_req = false;
+static void hotspot_start();
+static void hotspot_stop();
+static void hotspot_request_stop();
+
 static NOINLINE void serial_command_tick() {
     static char buf[24];
     static uint8_t len = 0;
@@ -185,6 +197,14 @@ static NOINLINE void serial_command_tick() {
 
             if (serial_cmd_equals(buf, "ip") || serial_cmd_equals(buf, "wifi")) {
                 wifi_print_status();
+            } else if (serial_cmd_equals(buf, "ap")) {
+                // Same thing as the triple click, without reaching for the board.
+                if (wifi_hotspot_is_on()) {
+                    hotspot_request_stop();
+                    Serial.println("[SER] Hotspot stopping");
+                } else {
+                    hotspot_start();
+                }
             } else if (serial_cmd_equals(buf, "canstat")) {
                 print_can_stats();
             } else if (serial_cmd_equals(buf, "debug")) {
@@ -192,11 +212,11 @@ static NOINLINE void serial_command_tick() {
                 web_dashboard_set_debug(g_serial_debug);
                 Serial.printf("[SER] Debug logs %s until reboot\n", g_serial_debug ? "ON" : "OFF");
             } else if (serial_cmd_equals(buf, "help") || serial_cmd_equals(buf, "?")) {
-                Serial.println("[SER] Commands: ip | canstat (per-bus CAN counters and state, "
-                               "loop timing) | debug ([DAS]/[NAG]/[BMS] frame logs on/off, "
-                               "until reboot)");
+                Serial.println("[SER] Commands: ip (WiFi state and URLs) | ap (hotspot on/off) | "
+                               "canstat (per-bus CAN counters and state, loop timing) | "
+                               "debug ([DAS]/[NAG]/[BMS] frame logs on/off, until reboot)");
             } else {
-                Serial.println("[SER] Unknown command. Type: ip, canstat, debug");
+                Serial.println("[SER] Unknown command. Type: ip, ap, canstat, debug");
             }
             continue;
         }
@@ -562,11 +582,23 @@ void recompute_rx_filter() {
 static TaskHandle_t g_web_task   = nullptr;
 static bool         g_web_on_task = false;
 
+// One pass of everything the web stack needs. Called from exactly one place at
+// a time — loop() on core 1, or the core-0 task above — so closing the HTTP/WS
+// sockets for the hotspot shutdown cannot race an in-flight handleClient().
+static void web_service_once() {
+    web_dashboard_update();
+    sync_http_can_stream_filter_if_needed();
+    recompute_rx_filter();  // RX ID whitelist (no-op while the flag is OFF)
+
+    if (g_hotspot_stop_req) {
+        g_hotspot_stop_req = false;
+        hotspot_stop();   // releases the sockets, then the radio
+    }
+}
+
 static void web_task_entry(void*) {
     for (;;) {
-        web_dashboard_update();
-        sync_http_can_stream_filter_if_needed();
-        recompute_rx_filter();  // RX ID whitelist (no-op while the flag is OFF)
+        web_service_once();
         vTaskDelay(1);   // yield every pass so the idle task + WDT are fed
     }
 }
@@ -1153,6 +1185,74 @@ static bool     g_sleep_warned   = false;
 static uint32_t g_power_last_rx_ms = 0;
 static bool     g_power_seen_any   = false;
 
+// ── On-demand hotspot ─────────────────────────────────────────────────────────
+// The AP is the single biggest idle consumer in this firmware (constant
+// beacons, radio never dozes) and it only earns its keep while somebody is
+// actually looking at the dashboard. So: off at boot, on with a triple click,
+// off again HOTSPOT_IDLE_OFF_MS after the last client left.
+//
+// Web services are torn down and re-bound with it, which is why the stop is
+// routed through web_service_once(): whichever context owns web_dashboard_update()
+// (loop() or the core-0 web task) must be the one that closes the sockets, or
+// it can be left half-way through handleClient() when they disappear.
+// g_hotspot_stop_req (the request bit) is declared up with the prototypes.
+
+// Acknowledgement flash: a press that only shows up in the serial log should
+// still be visible on the device. Three quick off/on flickers of whatever
+// colour the LED is already showing — no new colour, and nothing like the
+// factory-reset cue (full-brightness white that stays lit).
+static uint32_t g_led_flash_start = 0;
+static bool     g_led_flash_run   = false;
+
+static void led_flash_status() {
+    g_led_flash_start = millis();
+    g_led_flash_run   = true;
+}
+
+// Returns true while the flash has just drawn the LED (caller must not set it).
+static bool led_flash_tick(LedColor base) {
+    if (!g_led_flash_run) return false;
+    uint32_t elapsed = millis() - g_led_flash_start;
+    if (elapsed >= LED_FLASH_PULSES * 2u * LED_FLASH_STEP_MS) {
+        g_led_flash_run = false;
+        return false;
+    }
+    // Starts lit, so the first frame of the flash is the colour it replaces.
+    led_set(((elapsed / LED_FLASH_STEP_MS) % 2u) == 0 ? base : LED_OFF);
+    return true;
+}
+
+static void hotspot_start() {
+    if (wifi_hotspot_is_on()) {
+        Serial.println("[BTN] Hotspot already on");
+        return;
+    }
+    if (!wifi_hotspot_start(&g_state)) {
+        Serial.println("[BTN] Hotspot start FAILED — radio stays off");
+        return;
+    }
+    web_dashboard_init(&g_state, g_can, CAN_ACTIVE_BUS_COUNT, &g_state_mux);
+    http_can_stream_set_enabled(true);   // capture works in both modes (#108)
+    led_flash_status();
+    Serial.printf("[BTN] Hotspot ON — off after %lus with no client\n",
+                  (unsigned long)(HOTSPOT_IDLE_OFF_MS / 1000u));
+    wifi_print_status();   // dashboard + stream URLs, so there is nothing to guess
+}
+
+// Only ever called from web_service_once(), i.e. the task/loop that services
+// the web servers — see the note above.
+static void hotspot_stop() {
+    if (!wifi_hotspot_is_on()) return;
+    web_dashboard_stop();
+    wifi_hotspot_stop();
+    led_flash_status();
+    Serial.println("[BTN] Hotspot OFF");
+}
+
+static void hotspot_request_stop() {
+    g_hotspot_stop_req = true;
+}
+
 static void dispatch_clicks(int n) {
     if (n == 1) {
         // Toggle Listen-Only ↔ Active
@@ -1172,7 +1272,7 @@ static void dispatch_clicks(int n) {
         Serial.println(active ? "[BTN] → Active mode" : "[BTN] → Listen-Only mode");
         can_dump_log(active ? "MODE switched to Active — TX enabled" : "MODE switched to Listen-Only — TX disabled");
         prefs_save(&saved);
-    } else if (n >= 2) {
+    } else if (n == 2) {
         // Toggle BMS serial output
         FSDState saved;
         state_enter();
@@ -1182,6 +1282,13 @@ static void dispatch_clicks(int n) {
         state_exit();
         Serial.printf("[BTN] BMS output: %s\n", enabled ? "ON" : "OFF");
         prefs_save(&saved);
+    } else {
+        // 3+ clicks: toggle the WiFi hotspot (power saving, see HOTSPOT_IDLE_OFF_MS)
+        if (wifi_hotspot_is_on()) {
+            hotspot_request_stop();
+        } else {
+            hotspot_start();
+        }
     }
 }
 
@@ -1248,11 +1355,17 @@ static NOINLINE void button_tick() {
         }
     }
 
-    // Flush pending clicks after the double-click window closes
-    if (g_pending_clicks > 0 && !g_btn_down &&
-        (now - g_last_release_ms) >= DOUBLE_CLICK_MS) {
-        dispatch_clicks(g_pending_clicks);
-        g_pending_clicks = 0;
+    // Flush pending clicks once the click window closes. The window widens
+    // after the second click: that is what lets a third one complete a triple
+    // click instead of flushing as a double click followed by a single one.
+    // A lone click still fires after DOUBLE_CLICK_MS, so the mode toggle keeps
+    // its usual response time.
+    if (g_pending_clicks > 0 && !g_btn_down) {
+        uint32_t window = (g_pending_clicks >= 2) ? TRIPLE_CLICK_MS : DOUBLE_CLICK_MS;
+        if ((now - g_last_release_ms) >= window) {
+            dispatch_clicks(g_pending_clicks);
+            g_pending_clicks = 0;
+        }
     }
 
 #if defined(BOARD_TTGO_DISPLAY)
@@ -1287,15 +1400,20 @@ static void update_led() {
         led_set(LED_WHITE);
         return;
     }
+
+    LedColor base;
     if (s.rx_count == 0 && millis() > WIRING_WARN_MS) {
-        led_set(LED_RED);
+        base = LED_RED;
     } else if (s.tesla_ota_in_progress) {
-        led_set(LED_YELLOW);
+        base = LED_YELLOW;
     } else if (s.op_mode == OpMode_Active) {
-        led_set(LED_GREEN);
+        base = LED_GREEN;
     } else {
-        led_set(LED_BLUE);
+        base = LED_BLUE;
     }
+
+    if (led_flash_tick(base)) return;   // acknowledgement flicker in progress
+    led_set(base);
 }
 
 // ── CAN frame dispatcher ──────────────────────────────────────────────────────
@@ -2061,37 +2179,37 @@ void setup() {
     Serial.println("[BTN] Single click : toggle Listen-Only / Active");
     Serial.println("[BTN] Long press 3s: toggle NAG Killer");
     Serial.println("[BTN] Double click : toggle BMS serial output");
+    Serial.println("[BTN] Triple click : toggle WiFi hotspot (auto-off after 2 min idle)");
     Serial.println("[LED] Blue=Listen  Green=Active  Yellow=OTA  Red=Error");
 
-    // ── WiFi + Web dashboard (non-fatal if WiFi fails) ───────────────────────
-    if (wifi_init(&g_state)) {
-        web_dashboard_init(&g_state, g_can, CAN_ACTIVE_BUS_COUNT, &g_state_mux);
-        http_can_stream_set_enabled(true);  // capture works in both modes now (#108)
-        // Ring is allocated lazily on enable. If it was persisted ON, (re)apply
-        // it now that WiFi/web hold their heap — the guard refuses if too tight,
-        // so a persisted-ON device can never re-trigger the boot loop (#124).
-        if (g_state.blackbox_enabled) blackbox_set_enabled(true);
-        Serial.println("[SER] Type 'ip' in the serial monitor to print WiFi URLs again");
+    // ── WiFi: off at boot (power) ────────────────────────────────────────────
+    // An AP that beacons around the clock is the biggest idle consumer here
+    // (~100 mA over a CAN-only device) for a dashboard nobody reads while the
+    // car drives. The radio stays off until a triple click or the serial "ap"
+    // command brings the hotspot up; hotspot_start() then runs the same web
+    // bring-up this block used to run at boot.
+    Serial.println("[WiFi] Hotspot off at boot — triple click, or 'ap' here, to start it");
 
-        // RX ID whitelist (performance): apply the derived hardware acceptance
-        // filter now that the drivers and web stack are up. Done before the
-        // optional core-0 web task is created, so that task becomes the sole
-        // caller afterwards. No-op while the flag is OFF (accept-all, default).
-        recompute_rx_filter();
+    // Ring is allocated lazily on enable. If it was persisted ON, (re)apply it
+    // now, while the heap is still whole (no WiFi stack on it yet) — the guard
+    // refuses if the allocation would be too tight, so a persisted-ON device
+    // can never re-trigger the boot loop (#124).
+    if (g_state.blackbox_enabled) blackbox_set_enabled(true);
 
-        // Optional: run the web server in a task pinned to core 0 (PRO_CPU),
-        // next to the WiFi stack, so loop() on core 1 stays CAN-only (#270,
-        // part of #176). Opt-in (NVS "webtask"), created once; the toggle takes
-        // effect on restart only. Same priority as loopTask (1).
-        if (g_state.web_second_core) {
-            if (xTaskCreatePinnedToCore(web_task_entry, "webtask", 12288, nullptr, 1,
-                                        &g_web_task, 0) == pdPASS) {
-                g_web_on_task = true;
-                Serial.println("[WEB] Web server on core 0 (loop() is CAN-only)");
-            } else {
-                g_web_task = nullptr;
-                Serial.println("[WEB] Core-0 web task create failed — staying in loop()");
-            }
+    // Optional: run the web server in a task pinned to core 0 (PRO_CPU), next
+    // to the WiFi stack, so loop() on core 1 stays CAN-only (#270, part of
+    // #176). Opt-in (NVS "webtask"), created once; the toggle takes effect on
+    // restart only. Created whether or not the hotspot is up — it idles
+    // harmlessly until then, and creating it later would move web work from
+    // core 1 to core 0 mid-flight. Same priority as loopTask (1).
+    if (g_state.web_second_core) {
+        if (xTaskCreatePinnedToCore(web_task_entry, "webtask", 12288, nullptr, 1,
+                                    &g_web_task, 0) == pdPASS) {
+            g_web_on_task = true;
+            Serial.println("[WEB] Web server on core 0 (loop() is CAN-only)");
+        } else {
+            g_web_task = nullptr;
+            Serial.println("[WEB] Core-0 web task create failed — staying in loop()");
         }
     }
 }
@@ -2134,6 +2252,14 @@ void loop() {
     }
 
     button_tick();
+
+    // Hotspot idle timeout: the radio goes back off HOTSPOT_IDLE_OFF_MS after
+    // the last client left. The shutdown itself runs in web_service_once(),
+    // which owns the web sockets.
+    if (wifi_hotspot_is_on() && wifi_hotspot_idle()) {
+        hotspot_request_stop();
+    }
+
     serial_command_tick();
     ota_verify_tick(now);
     g_loop_health.mark(LOOP_STAGE_OTHER, micros());
@@ -2332,9 +2458,7 @@ void loop() {
     // When the web server runs on its own core-0 task (opt-in), loop() skips it
     // so core 1 stays CAN-only. The stage mark is kept either way.
     if (!g_web_on_task) {
-        web_dashboard_update();
-        sync_http_can_stream_filter_if_needed();
-        recompute_rx_filter();  // RX ID whitelist (no-op while the flag is OFF)
+        web_service_once();
     }
     g_loop_health.mark(LOOP_STAGE_WEB, micros());
 

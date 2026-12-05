@@ -53,6 +53,15 @@ static portMUX_TYPE *g_state_mux = nullptr;
 static WebServer        g_http(80);
 static WebSocketsServer g_ws(81);
 
+// Two independent facts, because the hotspot can be switched off and on:
+//   s_routes_up — request handlers, header list, page CRC: registered once,
+//                 they live in the objects and cost nothing while down.
+//   s_web_up    — the listening sockets on 80/81.  These do NOT survive
+//                 WiFi.mode(WIFI_OFF), so they are (re)bound on every hotspot
+//                 start and released in web_dashboard_stop().
+static bool     s_routes_up = false;
+static bool     s_web_up    = false;
+
 static uint32_t g_start_ms    = 0;
 static uint32_t g_last_rx     = 0;
 static uint32_t g_last_fps_ms = 0;
@@ -3778,59 +3787,83 @@ void web_dashboard_init(FSDState *state,
     g_can_buses   = can_buses;
     g_can_count   = can_count;
     g_state_mux   = state_mux;
-    g_start_ms    = millis();
-    g_last_fps_ms = millis();
-    g_last_rx     = state ? state->rx_count : 0;
-    g_last_can_seen_ms = (state && state->rx_count > 0) ? millis() : 0;
 
-    // The gzip trailer holds the CRC-32 of what was compressed.
-    const uint8_t *gz_end = WEB_HTML_GZ + sizeof(WEB_HTML_GZ);
-    uint32_t gz_crc = (uint32_t)gz_end[-8] | ((uint32_t)gz_end[-7] << 8) |
-                      ((uint32_t)gz_end[-6] << 16) | ((uint32_t)gz_end[-5] << 24);
-    g_page_gz_ok = esp_rom_crc32_le(0, (const uint8_t *)WEB_HTML, sizeof(WEB_HTML) - 1) == gz_crc;
-    Serial.printf("[Web] page %u bytes, gzip %u bytes%s\n", (unsigned)(sizeof(WEB_HTML) - 1),
-                  (unsigned)sizeof(WEB_HTML_GZ), g_page_gz_ok ? "" : " (CRC mismatch, not sent)");
+    if (!s_routes_up) {
+        // The gzip trailer holds the CRC-32 of what was compressed.
+        const uint8_t *gz_end = WEB_HTML_GZ + sizeof(WEB_HTML_GZ);
+        uint32_t gz_crc = (uint32_t)gz_end[-8] | ((uint32_t)gz_end[-7] << 8) |
+                          ((uint32_t)gz_end[-6] << 16) | ((uint32_t)gz_end[-5] << 24);
+        g_page_gz_ok = esp_rom_crc32_le(0, (const uint8_t *)WEB_HTML, sizeof(WEB_HTML) - 1) == gz_crc;
+        Serial.printf("[Web] page %u bytes, gzip %u bytes%s\n", (unsigned)(sizeof(WEB_HTML) - 1),
+                      (unsigned)sizeof(WEB_HTML_GZ), g_page_gz_ok ? "" : " (CRC mismatch, not sent)");
 
-    g_http.on("/",           HTTP_GET,  handle_root);
-    g_http.on("/api/status", HTTP_GET,  handle_status);
-    g_http.on("/api/cmd",    HTTP_POST, handle_cmd);
-    g_http.on("/api/aux",    HTTP_GET,  handle_aux);
-    g_http.on("/auth",       HTTP_GET,  handle_auth);
-    g_http.on("/sdformat",   HTTP_POST, handle_sdformat);
-    g_http.on("/blackbox/list", HTTP_GET, handle_blackbox_list);
-    g_http.on("/blackbox/get",  HTTP_GET, handle_blackbox_get);
-    g_http.on("/restart",    HTTP_GET,  handle_restart);
-    g_http.on("/update",     HTTP_POST, handle_ota_done, handle_ota_upload);
-    // Captive portal: OS probe routes + catch-all onNotFound (SoftAP only).
-    // Registered last so the explicit routes above take precedence.
-    captive_portal_register_routes(g_http);
-    // WebServer keeps only the request headers named here (plus Authorization),
-    // and collectHeaders() replaces the list instead of adding to it. This is
-    // the last call before begin(), so it names every header a handler reads:
-    // Content-Type and Origin for /api/cmd, Origin for /sdformat, User-Agent
-    // for the captive portal's probes, Accept-Encoding for the page.
-    const char *collect[] = { "Content-Type", "Origin", "User-Agent", "Accept-Encoding" };
-    g_http.collectHeaders(collect, sizeof(collect) / sizeof(collect[0]));
-    g_http.begin();
-    captive_portal_begin();
-    http_can_stream_init();
+        g_http.on("/",           HTTP_GET,  handle_root);
+        g_http.on("/api/status", HTTP_GET,  handle_status);
+        g_http.on("/api/cmd",    HTTP_POST, handle_cmd);
+        g_http.on("/api/aux",    HTTP_GET,  handle_aux);
+        g_http.on("/auth",       HTTP_GET,  handle_auth);
+        g_http.on("/sdformat",   HTTP_POST, handle_sdformat);
+        g_http.on("/blackbox/list", HTTP_GET, handle_blackbox_list);
+        g_http.on("/blackbox/get",  HTTP_GET, handle_blackbox_get);
+        g_http.on("/restart",    HTTP_GET,  handle_restart);
+        g_http.on("/update",     HTTP_POST, handle_ota_done, handle_ota_upload);
+        // Captive portal: OS probe routes + catch-all onNotFound (SoftAP only).
+        // Registered last so the explicit routes above take precedence.
+        captive_portal_register_routes(g_http);
+        // WebServer keeps only the request headers named here (plus Authorization),
+        // and collectHeaders() replaces the list instead of adding to it. This is
+        // the last call before begin(), so it names every header a handler reads:
+        // Content-Type and Origin for /api/cmd, Origin for /sdformat, User-Agent
+        // for the captive portal's probes, Accept-Encoding for the page.
+        const char *collect[] = { "Content-Type", "Origin", "User-Agent", "Accept-Encoding" };
+        g_http.collectHeaders(collect, sizeof(collect) / sizeof(collect[0]));
+        s_routes_up = true;
+    }
 
-    g_ws.begin();
-    g_ws.onEvent(ws_event);
-    g_ws.onValidateHttpHeader(ws_header_ok, nullptr, 0);
-    // Drop a client that vanished without closing (phone WiFi off, out of
-    // range) in ~10 s — ping every 2 s, disconnect after 3 missed 3 s pongs.
-    // Otherwise every 1 Hz broadcast to it blocks loop() for up to
-    // WEBSOCKETS_TCP_TIMEOUT (5 s), starving CAN RX and the nag echo (#270).
-    g_ws.enableHeartbeat(2000, 3000, 3);
+    if (!s_web_up) {
+        // Fresh sockets on every hotspot start: the counters below restart from
+        // "now", so the FPS figure does not average in the idle stretch and a
+        // stale rx_count does not look like a burst.
+        g_start_ms    = millis();
+        g_last_fps_ms = millis();
+        g_last_rx     = state ? state->rx_count : 0;
+        g_last_can_seen_ms = (state && state->rx_count > 0) ? millis() : 0;
 
-    Serial.println("[Web] HTTP :80  WS :81 — ready");
+        g_http.begin();
+        // Re-entrant by design: captive_portal_begin() releases its old socket
+        // first ("called again: release the socket first").
+        captive_portal_begin();
+        http_can_stream_init();   // rebinds :82; no-op the first time
+
+        g_ws.begin();
+        g_ws.onEvent(ws_event);
+        g_ws.onValidateHttpHeader(ws_header_ok, nullptr, 0);
+        // Drop a client that vanished without closing (phone WiFi off, out of
+        // range) in ~10 s — ping every 2 s, disconnect after 3 missed 3 s pongs.
+        // Otherwise every 1 Hz broadcast to it blocks loop() for up to
+        // WEBSOCKETS_TCP_TIMEOUT (5 s), starving CAN RX and the nag echo (#270).
+        g_ws.enableHeartbeat(2000, 3000, 3);
+
+        s_web_up = true;
+        Serial.println("[Web] HTTP :80  WS :81 — ready");
+    }
+}
+
+void web_dashboard_stop() {
+    if (!s_web_up) return;
+    s_web_up = false;   // update() bails out from here on
+    // ESP32 branch of WebSocketsServer::close() calls _server->end(), i.e. the
+    // :81 listener is really released; WebServer::stop() does the same for :80.
+    // Both are re-bound by the begin() calls in web_dashboard_init().
+    g_ws.close();
+    g_http.stop();
+    Serial.println("[Web] HTTP/WS stopped — sockets released");
 }
 
 void web_dashboard_set_debug(bool on) { g_debug = on; }
 
 void web_dashboard_update() {
-    if (g_state == nullptr) return;   // init was never called (WiFi failed)
+    if (!s_web_up || g_state == nullptr) return;   // hotspot off, or init never called
 
     captive_portal_process();
     g_http.handleClient();
